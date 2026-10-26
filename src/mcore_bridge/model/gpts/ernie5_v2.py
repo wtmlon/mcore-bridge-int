@@ -9,7 +9,6 @@ from functools import partial
 from megatron.core.models.common.embeddings import RotaryEmbedding, apply_rotary_pos_emb
 from megatron.core.optimizer import optimizer as mcore_optimizer
 from megatron.core.tensor_parallel.mappings import gather_from_sequence_parallel_region
-from megatron.core.transformer.dot_product_attention import DotProductAttention
 from megatron.core.transformer.enums import AttnMaskType
 from megatron.core.transformer.mlp import MLP, MLPSubmodules
 from megatron.core.transformer.module import MegatronModule
@@ -17,7 +16,6 @@ from megatron.core.transformer.moe.moe_layer import MoELayer, MoESubmodules
 from megatron.core.transformer.moe.moe_utils import apply_router_token_dropping
 from megatron.core.transformer.moe.router import TopKRouter
 from megatron.core.transformer.moe.shared_experts import SharedExpertMLP
-from megatron.core.transformer.multi_latent_attention import MLASelfAttention, MLASelfAttentionSubmodules
 from megatron.core.transformer.spec_utils import ModuleSpec
 from megatron.core.transformer.transformer_block import TransformerBlockSubmodules, get_num_layers_to_build
 from megatron.core.transformer.transformer_layer import TransformerLayerSubmodules, get_transformer_layer_offset
@@ -62,7 +60,7 @@ except ImportError:
 
 @dataclass
 class Ernie5V2Config(ModelConfig):
-    # Per-layer attention type (hca | mla | mla_dense), length num_layers + #MTP, in HF compress_ratios order.
+    # Per-layer attention type (hca | mla), length num_layers + #MTP, in HF compress_ratios order.
     ernie_layer_types: Optional[List[str]] = None
     # MLA layer geometry (HF hybrid_mla_*); the global config keeps the HCA geometry.
     ernie_hybrid_mla_dims: Optional[dict] = None
@@ -115,6 +113,9 @@ class Ernie5V2Config(ModelConfig):
             # Without latent-MQA layers the switch would be a silent no-op.
             raise ValueError('mqa_latent_rope_adjacent_pairing requires hybrid_mla_attention="mqa_dsa" '
                              'and at least one compress_ratios entry equal to -2.')
+        if 'mla' in (self.ernie_layer_types or []) and self.ernie_hybrid_mla_attention != 'mqa_dsa':
+            raise ValueError('Ernie5V2 implements the compress_ratio -2 layers only as latent MQA; '
+                             f'got hybrid_mla_attention={self.ernie_hybrid_mla_attention!r}.')
         super().__post_init__()
 
 
@@ -754,245 +755,26 @@ class ErnieHCAAttention(DSv4HybridSelfAttention):
         return output, bias
 
 
-class ErnieMLACoreAttention(DotProductAttention):
-    """Local core attention for the MLA layers: head_dim 256 with a learnable softmax sink."""
-
-    def __init__(self,
-                 config,
-                 layer_number,
-                 attn_mask_type,
-                 attention_type,
-                 attention_dropout=None,
-                 softmax_scale=None,
-                 k_channels=None,
-                 v_channels=None,
-                 num_splits=None,
-                 cp_comm_type=None,
-                 pg_collection=None):
-        # config.kv_channels is the global HCA head dim (512); the MLA value head is v_channels (256).
-        if v_channels is not None and config.kv_channels != v_channels:
-            config = copy.copy(config)
-            config.kv_channels = v_channels
-        super().__init__(
-            config=config,
-            layer_number=layer_number,
-            attn_mask_type=attn_mask_type,
-            attention_type=attention_type,
-            attention_dropout=attention_dropout,
-            softmax_scale=softmax_scale,
-            cp_comm_type=cp_comm_type,
-            pg_collection=pg_collection,
-        )
-        if self.config.softmax_type == 'learnable' and self.softmax_offset is not None:
-            # The checkpoint stores the sink in fp32; a bf16 parameter would quantize it on round trip.
-            self.softmax_offset = mark_keep_in_fp32(nn.Parameter(self.softmax_offset.detach().float()))
-            _seed_zero_sink(self.softmax_offset)
-
-    def forward_varlen(self, query, key, value, cu_q, cu_k, max_q, max_k):
-        """[t_q, h, d] queries vs [t_k, h, d] keys, doc-causal (bottom-right aligned) varlen FA3 + sink."""
-        sink = self.softmax_offset
-        if sink is None:
-            sink = torch.full((query.shape[1], ), float('-inf'), dtype=torch.float32, device=query.device)
-        return _ErnieFlashDenseSink.apply(query, key, value, sink, cu_q, cu_k, max_q, max_k, self.softmax_scale)
-
-
-class _ErnieFlashDenseSink(torch.autograd.Function):
-    """Varlen causal FA3 with a learnable per-head sink logit and an analytic sink gradient."""
-
-    @staticmethod
-    def forward(ctx, query, key, value, sink, cu_q, cu_k, max_q, max_k, scale):
-        from flash_attn_interface import _flash_attn_forward
-        o, lse, *_ = _flash_attn_forward(
-            query,
-            key,
-            value,
-            None,
-            None,
-            None,
-            None,
-            cu_q,
-            cu_k,
-            None,
-            None,
-            None,
-            max_q,
-            max_k,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            scale,
-            causal=True,
-            window_size_left=-1,
-            window_size_right=-1)
-        sink_f = sink.float()
-        lse_full = torch.logaddexp(lse, sink_f[:, None])  # [h, t_q]
-        out = (o.float() * torch.exp(lse - lse_full).t().unsqueeze(-1)).to(o.dtype)
-        ctx.save_for_backward(query, key, value, out, lse_full.contiguous(), sink_f, cu_q, cu_k)
-        ctx.max_q, ctx.max_k, ctx.scale, ctx.sink_dtype = max_q, max_k, scale, sink.dtype
-        return out
-
-    @staticmethod
-    def backward(ctx, grad):
-        from flash_attn_interface import _flash_attn_backward
-        query, key, value, out, lse_full, sink, cu_q, cu_k = ctx.saved_tensors
-        grad = grad.contiguous()
-        dq, dk, dv = torch.empty_like(query), torch.empty_like(key), torch.empty_like(value)
-        _flash_attn_backward(grad, query, key, value, out, lse_full, cu_q, cu_k, None, None, ctx.max_q, ctx.max_k, dq,
-                             dk, dv, ctx.scale, True, -1, -1, 0.0, False, 0)
-        delta = (out.float() * grad.float()).sum(-1)  # [t_q, h]
-        grad_sink = -(torch.exp(sink[:, None] - lse_full) * delta.t()).sum(-1)
-        return dq, dk, dv, grad_sink.to(ctx.sink_dtype), None, None, None, None, None
-
-
-class ErnieMLAAttention(MLASelfAttention):
-    """MLA layer (compress_ratio -2): own geometry, plain RoPE, learnable softmax offset, Ernie output chain."""
-
-    def __init__(self, config, submodules, layer_number, **kwargs):
-        super().__init__(
-            config=self._build_layer_config(config), submodules=submodules, layer_number=layer_number, **kwargs)
-        dims = config.ernie_hybrid_mla_dims
-        self._ernie_rope = (self.rotary_pos_emb, )
-        self.vha = VHAPostmix(self.config, num_heads=dims['num_heads'], rank=config.ernie_vha_rank)
-        self.output_gate = AttentionOutputGate(
-            self.config, out_width=dims['num_heads'] * dims['v_head_dim'], gate_in=dims['q_lora_rank'])
-
-    @staticmethod
-    def _build_layer_config(config):
-        dims = config.ernie_hybrid_mla_dims
-        cfg = copy.copy(config)
-        cfg.q_lora_rank = dims['q_lora_rank']
-        cfg.kv_lora_rank = dims['kv_lora_rank']
-        cfg.qk_head_dim = dims['qk_nope_head_dim']
-        cfg.qk_pos_emb_head_dim = dims['qk_rope_head_dim']
-        cfg.v_head_dim = dims['v_head_dim']
-        cfg.num_attention_heads = dims['num_heads']
-        cfg.num_query_groups = dims['num_heads']  # expanded MLA KV is MHA
-        cfg.rope_type = 'rope'
-        cfg.rotary_base = dims['rope_theta']
-        # mscale 1 -> softmax_scale = 1 / sqrt(qk_nope + qk_rope)
-        cfg.rotary_scaling_factor = 1.0
-        cfg.mscale = 1.0
-        cfg.mscale_all_dim = 0.0
-        cfg.softmax_type = 'learnable'  # HF self_attn.core_attention.softmax_offset
-        cfg.apply_rope_fusion = False
-        return cfg
-
-    def forward(
-        self,
-        hidden_states,
-        attention_mask,
-        key_value_states=None,
-        inference_context=None,
-        rotary_pos_emb=None,
-        rotary_pos_cos=None,
-        rotary_pos_sin=None,
-        rotary_pos_cos_sin=None,
-        attention_bias=None,
-        packed_seq_params=None,
-        position_ids=None,
-        sequence_len_offset=None,
-        *,
-        inference_params=None,
-    ):
-        _check_attention_inputs(rotary_pos_emb, attention_bias, rotary_pos_cos, rotary_pos_sin, rotary_pos_cos_sin,
-                                inference_context, inference_params)
-        if packed_seq_params is not None and packed_seq_params.qkv_format == 'thd':
-            return self._forward_thd(hidden_states, packed_seq_params)
-        # q_compressed is the q_a_layernorm output (the gate source)
-        query, key, value, q_compressed, _ = self.get_query_key_value_tensors(hidden_states, key_value_states,
-                                                                              position_ids, packed_seq_params)
-        query, key, value = query.contiguous(), key.contiguous(), value.contiguous()
-
-        core_attn_manager = off_interface(self.offload_core_attention and self.training, query, 'core_attn')
-        with core_attn_manager as query:
-            core_attn_out = self._run_core_attention(
-                query, key, value, attention_mask, packed_seq_params=packed_seq_params)
-        core_attn_out = core_attn_manager.group_offload(core_attn_out, forced_released_tensors=[query, key, value])
-
-        if packed_seq_params is not None and packed_seq_params.qkv_format == 'thd':
-            core_attn_out = core_attn_out.reshape(core_attn_out.size(0), 1, -1)  # (t, np, hn) -> (t, 1, np*hn)
-        if self.recompute_up_proj:
-            self.qkv_up_checkpoint.discard_output_and_register_recompute(core_attn_out)
-            self.qkv_up_checkpoint = None
-
-        s, b = core_attn_out.shape[:2]
-        n_heads = self.num_attention_heads_per_partition
-        core_attn_out = self.vha(core_attn_out.view(s, b, n_heads, -1)).view(s, b, n_heads * self.config.v_head_dim)
-        core_attn_out = self.output_gate(core_attn_out, gate_src=q_compressed)
-
-        attn_proj_manager = off_interface(self.offload_attn_proj, core_attn_out, 'attn_proj')
-        with attn_proj_manager as core_attn_out:
-            output, bias = self.linear_proj(core_attn_out)
-        output = attn_proj_manager.group_offload(output, forced_released_tensors=[core_attn_out])
-        return output, bias
-
-    def _forward_thd(self, hidden_states, packed_seq_params):
-        """THD path: per-document RoPE, local queries vs CP-gathered K/V, varlen doc-causal FA3 with the sink."""
-        cfg = self.config
-        s, b = hidden_states.shape[:2]
-        assert b == 1, f'THD expects batch 1, got {b}'
-        device = hidden_states.device
-        cp_group = packed_seq_params.cp_group
-        if cp_group is None:
-            from megatron.core import parallel_state
-            cp_group = parallel_state.get_context_parallel_group()
-        cp_size, cp_rank = cp_group.size(), cp_group.rank()
-        if cp_size > 1 and packed_seq_params.cp_partition_mode != 'contiguous':
-            raise ValueError('Ernie5V2 MLA THD CP requires a contiguous CP partition.')
-        cu = packed_seq_params.cu_seqlens_q_padded
-        if cu is None:
-            cu = packed_seq_params.cu_seqlens_q
-        bounds = cu.long()
-        global_start = cp_rank * s
-        rows = torch.arange(global_start, global_start + s, device=device)
-        doc_ids = torch.bucketize(rows, bounds[1:], right=True).clamp_max(bounds.shape[0] - 2)
-        positions = (rows - bounds[doc_ids])[:, None].expand(s, b)
-
-        n, dv = self.num_attention_heads_per_partition, cfg.v_head_dim
-        nope, rope = cfg.qk_head_dim, cfg.qk_pos_emb_head_dim
-        q_compressed, kv_combined = self._qkv_down_projection(hidden_states)
-        kv_compressed, k_pe = torch.split(kv_combined, [cfg.kv_lora_rank, rope], dim=-1)
-        q_compressed = self.q_layernorm(q_compressed)
-        q, _ = self.linear_q_up_proj(q_compressed)
-        kv, _ = self.linear_kv_up_proj(self.kv_layernorm(kv_compressed))
-        q_nope, q_pe = torch.split(q.view(s, b, n, self.q_head_dim), [nope, rope], dim=-1)
-        k_nope, value = torch.split(kv.view(s, b, n, nope + dv), [nope, dv], dim=-1)
-        theta = cfg.ernie_hybrid_mla_dims['rope_theta']
-        q_pe = _ernie_half_rope(_ernie_deinterleave(q_pe), positions, theta, rope)
-        k_pe = _ernie_half_rope(_ernie_deinterleave(k_pe).unsqueeze(-2), positions, theta, rope)
-        query = torch.cat([q_nope, q_pe], dim=-1)
-        key = torch.cat([k_nope, k_pe.expand(-1, -1, n, -1)], dim=-1)
-        value = value.contiguous()
-        if cp_size > 1:  # all-gather backward = reduce-scatter
-            key = gather_from_sequence_parallel_region(key, group=cp_group)
-            value = gather_from_sequence_parallel_region(value, group=cp_group)
-
-        # Each local document attends to its global prefix [doc_start, min(doc_end, g1)), one contiguous slice.
-        g0, g1 = global_start, global_start + s
-        cu_q, cu_k, k_lo = [0], [0], None
-        for start, end in zip(bounds[:-1].tolist(), bounds[1:].tolist()):
-            lo, hi = max(start, g0), min(end, g1)
-            if lo >= hi:
-                continue
-            k_lo = start if k_lo is None else k_lo
-            cu_q.append(cu_q[-1] + hi - lo)
-            cu_k.append(hi - k_lo)
-        assert cu_q[-1] == s, f'cu_seqlens {bounds.tolist()} do not cover the local rows [{g0}, {g1})'
-        max_q = max(e - a for a, e in zip(cu_q[:-1], cu_q[1:]))
-        max_k = max(e - a for a, e in zip(cu_k[:-1], cu_k[1:]))
-        cu_q, cu_k = (torch.tensor(x, dtype=torch.int32, device=device) for x in (cu_q, cu_k))
-        out = self.core_attention.forward_varlen(
-            query.view(s, n, -1), key[k_lo:g1].flatten(0, 1), value[k_lo:g1].flatten(0, 1), cu_q, cu_k, max_q, max_k)
-
-        out = self.vha(out.view(s, b, n, dv)).view(s, b, n * dv)
-        out = self.output_gate(out, gate_src=q_compressed)
-        return self.linear_proj(out)
+def _ernie_mla_layer_config(config):
+    """Latent-MQA layer config: the MLA geometry (HF hybrid_mla_*) on top of the global HCA config."""
+    dims = config.ernie_hybrid_mla_dims
+    cfg = copy.copy(config)
+    cfg.q_lora_rank = dims['q_lora_rank']
+    cfg.kv_lora_rank = dims['kv_lora_rank']
+    cfg.qk_head_dim = dims['qk_nope_head_dim']
+    cfg.qk_pos_emb_head_dim = dims['qk_rope_head_dim']
+    cfg.v_head_dim = dims['v_head_dim']
+    cfg.num_attention_heads = dims['num_heads']
+    cfg.num_query_groups = dims['num_heads']
+    cfg.rope_type = 'rope'
+    cfg.rotary_base = dims['rope_theta']
+    # mscale 1 -> softmax_scale = 1 / sqrt(qk_nope + qk_rope)
+    cfg.rotary_scaling_factor = 1.0
+    cfg.mscale = 1.0
+    cfg.mscale_all_dim = 0.0
+    cfg.softmax_type = 'learnable'  # HF self_attn.core_attention.softmax_offset
+    cfg.apply_rope_fusion = False
+    return cfg
 
 
 class ErnieSplitFeatureTopKRouter(TopKRouter):
@@ -1388,8 +1170,8 @@ class ErnieMQACoreAttention(MegatronModule):
 class ErnieMQAAttention(MegatronModule):
     """ERNIE-5.5 latent MQA: absorb K before attention and de-absorb V afterwards."""
 
-    def __init__(self, config, submodules, layer_number, **kwargs):
-        config = ErnieMLAAttention._build_layer_config(config)
+    def __init__(self, config, layer_number, submodules=None, **kwargs):
+        config = _ernie_mla_layer_config(config)
         super().__init__(config=config)
         self.layer_number = layer_number
         self.dims = dims = config.ernie_hybrid_mla_dims
@@ -1531,9 +1313,8 @@ def _build_shared_experts(*, config, pg_collection, gate: bool = False, submodul
 
 
 def get_ernie5v2_layer_spec(config, attention_type: str, is_moe: bool) -> ModuleSpec:
-    """TransformerLayer spec of one Ernie5V2 layer slot (attention_type: 'hca' | 'mla' | 'mla_dense')."""
+    """TransformerLayer spec of one Ernie5V2 layer slot (attention_type: 'hca' | 'mla')."""
     backend = _get_backend(config)
-    qk_norm = backend.layer_norm(rms_norm=True, for_qk=True)
     if attention_type == 'hca':
         attention = get_dsv4_hybrid_module_spec_for_backend(config, backend)
         attention.module = ErnieHCAAttention
@@ -1541,23 +1322,11 @@ def get_ernie5v2_layer_spec(config, attention_type: str, is_moe: bool) -> Module
         core_attention = attention.submodules.core_attention.submodules
         core_attention.indexer = None  # csa_dense_mode, index_topk=-1
         core_attention.compressor.module = ErnieCompressor
-    elif attention_type in ('mla', 'mla_dense'):
-        # 'mla_dense' (HF mla_dense_layers): plain MLA (mha) attention even when the MLA layers are latent MQA
-        is_mqa = attention_type == 'mla' and config.ernie_hybrid_mla_attention == 'mqa_dsa'
+    elif attention_type == 'mla':
+        # ErnieMQAAttention builds its own projections, so the spec carries no submodules.
         attention = ModuleSpec(
-            module=ErnieMQAAttention if is_mqa else ErnieMLAAttention,
+            module=ErnieMQAAttention,
             params={'attn_mask_type': AttnMaskType.causal},
-            submodules=MLASelfAttentionSubmodules(
-                linear_q_down_proj=backend.linear(),
-                linear_q_up_proj=backend.column_parallel_linear(),
-                linear_kv_down_proj=backend.linear(),
-                linear_kv_up_proj=backend.column_parallel_linear(),
-                linear_q_proj=None,
-                core_attention=ModuleSpec(module=ErnieMLACoreAttention, params={}),
-                linear_proj=backend.row_parallel_linear(),
-                q_layernorm=qk_norm,
-                kv_layernorm=qk_norm,
-            ),
             metainfo={'fuse_input_layernorm': False},
         )
     else:
@@ -1738,8 +1507,7 @@ _HCA_KEYS = [(k, k) for k in [
 ]]
 _MLA_KEYS = [('linear_q_down_proj.weight', 'q_a_proj.weight'), ('linear_q_up_proj.weight', 'q_b_proj.weight'),
              ('linear_kv_down_proj.weight', 'kv_a_proj_with_mqa.weight'),
-             ('linear_kv_up_proj.weight', 'kv_b_proj.weight'), ('q_layernorm.weight', 'q_a_layernorm.weight'),
-             ('kv_layernorm.weight', 'kv_a_layernorm.weight'),
+             ('q_layernorm.weight', 'q_a_layernorm.weight'), ('kv_layernorm.weight', 'kv_a_layernorm.weight'),
              ('core_attention.softmax_offset', 'core_attention.softmax_offset')]
 _W_TO_HF = {'.w1.': '.gate_proj.', '.w3.': '.up_proj.', '.w2.': '.down_proj.'}
 
@@ -1793,11 +1561,10 @@ class Ernie5V2Bridge(GPTBridge):
         else:
             hf_state_dict = {}
         layer_type = self.config.ernie_layer_types[self.config.num_layers if layer_idx < 0 else layer_idx]
-        is_mqa = layer_type == 'mla' and self.config.ernie_hybrid_mla_attention == 'mqa_dsa'
+        is_mqa = layer_type == 'mla'
         attention_keys = _HCA_KEYS if layer_type == 'hca' else _MLA_KEYS
         if is_mqa:
-            attention_keys = [(k, v) for k, v in attention_keys if k != 'linear_kv_up_proj.weight']
-            attention_keys += [
+            attention_keys = attention_keys + [
                 (f'core_attention.indexer.{key}', f'core_attention.indexer.{key}')
                 for key in ['wq_b.weight', 'wk.weight', 'k_norm.weight', 'k_norm.bias', 'weights_proj.weight']
             ]

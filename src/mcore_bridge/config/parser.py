@@ -263,10 +263,8 @@ def hf_to_mcore_config(hf_config: PretrainedConfig) -> Dict[str, Any]:
         ratios = [int(r) for r in hf_config.compress_ratios]
         res['mtp_num_layers'] = getattr(hf_config, 'num_nextn_predict_layers', 0) or None
         res['ernie_layer_types'] = ['mla' if r == -2 else 'hca' for r in ratios]
-        # mla_dense_layers: MLA layers kept as plain dense (mha) attention under hybrid_mla_attention=mqa_dsa
-        for i in getattr(hf_config, 'mla_dense_layers', None) or []:
-            assert res['ernie_layer_types'][i] == 'mla', f'mla_dense_layers[{i}] must be a compress_ratio -2 layer'
-            res['ernie_layer_types'][i] = 'mla_dense'
+        if getattr(hf_config, 'mla_dense_layers', None):
+            raise ValueError('Ernie5V2 does not support mla_dense_layers; all compress_ratio -2 layers are latent MQA.')
         # megatron-core accepts only {0, 4, 128}; MLA layers never read it. ModelConfig appends the MTP entries.
         res['csa_compress_ratios'] = [128 if r == -2 else r for r in ratios[:res['num_layers']]]
         res['ernie_hybrid_mla_dims'] = {
