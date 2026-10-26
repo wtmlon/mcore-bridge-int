@@ -189,43 +189,6 @@ class ErnieMoELayer(MoELayer):
     def _normalize_latent(self, module, inputs):
         return (self.latent_norm(inputs[0]), *inputs[1:])
 
-    def forward(self, hidden_states, *args, **kwargs):
-        if self.config.expert_model_parallel_size != 1 or not self.config.moe_grouped_gemm:
-            return super().forward(hidden_states, *args, **kwargs)
-        # Probabilities scale each expert's down-projection output, accumulated in bf16 in expert order.
-        shape = hidden_states.shape
-        x = hidden_states.reshape(-1, shape[-1])
-        probs, routes = self.router(x)
-        shared = self.shared_experts(hidden_states) if self.shared_experts is not None else None
-        if self.config.moe_latent_size:
-            x, _ = self.fc1_latent_proj(x)
-        output = torch.zeros_like(x)
-        output_fp32 = torch.zeros_like(x, dtype=torch.float32)
-        for expert in range(self.num_local_experts):
-            rows = torch.where(routes[:, expert])[0]
-            if rows.numel() == 0:
-                continue
-            fc1 = getattr(self.experts.linear_fc1, f'weight{expert}')
-            fc2 = getattr(self.experts.linear_fc2, f'weight{expert}')
-            intermediate = _ernie_linear(x[rows], fc1)
-            if self.config.ernie_hidden_act == 'situ':
-                intermediate = ErnieSiTUActivation(self.config)(intermediate)
-            else:
-                gate, up = intermediate.chunk(2, dim=-1)
-                intermediate = F.silu(gate) * up
-            values = _ernie_linear(intermediate, fc2)
-            values = (values.float() * probs[rows, expert, None]).to(output.dtype)
-            expert_output = torch.zeros_like(output_fp32)
-            expert_output.index_copy_(0, rows, values.float())
-            output_fp32 = output_fp32 + expert_output
-        output = output_fp32.to(output.dtype)
-        if self.config.moe_latent_size:
-            output, _ = self.fc2_latent_proj(output)
-        output = output.reshape(shape)
-        if shared is not None:
-            output = output + shared
-        return output, None
-
 
 def apply_multimax(logits, ranges, ts, compute_in_fp32: bool = False):
     """Multimax lm_head correction: x + t0*relu(r0-x) + t1*relu(x-r1) + t2*relu(r2-x)^2 + t3*relu(x-r3)^2."""
@@ -338,40 +301,6 @@ class ErnieCompressor(_McoreCompressor):
     def __init__(self, config, *args, **kwargs):
         super().__init__(config, *args, **kwargs)
         self._fp32_pool = config.ernie_fp32_pool_compress
-
-    def _forward_sbhd(self, x):
-        if not self._fp32_pool:
-            return super()._forward_sbhd(x)
-        sq = x.size(0)
-        ratio = self.compress_ratio
-        if sq < ratio:
-            return None
-        with _csa.get_fp8_disabled_context(self.config):
-            kv, _ = self.linear_wkv(x)
-            score, _ = self.linear_wgate(x)
-        n_compressed = sq // ratio
-        cutoff = n_compressed * ratio
-        kv = kv[:cutoff].view(n_compressed, ratio, kv.shape[1], -1)
-        score = score[:cutoff].view(n_compressed, ratio, score.shape[1], -1) + self.ape.view(1, ratio, 1, -1)
-        if self.overlap:
-            kv = self._overlap_transform(kv, fill_value=0)
-            score = self._overlap_transform(score, fill_value=float('-inf'))
-        weights = torch.softmax(score, dim=1, dtype=torch.float32)
-        kv = (kv.float() * weights).sum(dim=1)
-        kv = self.norm(kv.to(x.dtype))
-        kv = _csa._apply_rope(
-            kv,
-            self.head_dim - self.qk_pos_emb_head_dim,
-            self.qk_pos_emb_head_dim,
-            self.rotary_pos_emb,
-            self.config,
-            n_compressed,
-            ratio=ratio,
-            cp_group=self.pg_collection.cp,
-        )
-        if self.rotate:
-            kv = _csa.rotate_activation(kv)
-        return kv.to(x.dtype)
 
     def _forward_thd(self, x, cu_seqlens, max_seqlen_q=None, compressed_group_ids=None, fixed_total_comp=None):
         if not self._fp32_pool:
@@ -567,6 +496,11 @@ def _check_attention_inputs(rotary_pos_emb, attention_bias, rotary_pos_cos, rota
     assert inference_context is None and inference_params is None, 'Inference is not supported.'
 
 
+def _check_thd(packed_seq_params):
+    if packed_seq_params is None or packed_seq_params.qkv_format != 'thd':
+        raise ValueError('Ernie5V2 only supports packed THD inputs; train with --padding_free true.')
+
+
 class ErnieHCAAttention(DSv4HybridSelfAttention):
     """HCA layer (compress_ratio 128): DSv4 hybrid attention with plain RoPE and the Ernie output chain."""
 
@@ -590,39 +524,6 @@ class ErnieHCAAttention(DSv4HybridSelfAttention):
         self.output_gate = AttentionOutputGate(
             config, out_width=self.config.o_groups * self.config.o_lora_rank, gate_in=self.config.q_lora_rank)
 
-    def get_query_key_value_tensors(self,
-                                    hidden_states,
-                                    key_value_states=None,
-                                    position_ids=None,
-                                    packed_seq_params=None,
-                                    boundary_hidden=None):
-        if packed_seq_params is not None:
-            return super().get_query_key_value_tensors(
-                hidden_states, key_value_states, position_ids, packed_seq_params, boundary_hidden=boundary_hidden)
-        q, _ = self.linear_q_down_proj(hidden_states)
-        q = self.q_layernorm(q)
-        query, _ = self.linear_q_up_proj(q)
-        query = query.view(*query.shape[:-1], self.num_attention_heads_per_partition, self.config.v_head_dim)
-        # Keep the bf16 rounding boundaries of the query norm.
-        query = query * torch.rsqrt(query.square().mean(-1, keepdim=True) + self.config.layernorm_epsilon)
-        key, _ = self.linear_kv_proj(hidden_states)
-        key = self.kv_layernorm(key).unsqueeze(-2)
-        freqs = self.rotary_pos_emb(hidden_states.shape[0])
-        if isinstance(freqs, tuple):
-            freqs = freqs[0]
-        dim = self.config.qk_pos_emb_head_dim
-
-        def rotate(x):
-            content, x = x[..., :-dim], x[..., -dim:]
-            x = torch.cat([x[..., 0::2], x[..., 1::2]], dim=-1)
-            a, b = x.chunk(2, dim=-1)
-            x = x * freqs.cos().to(x.dtype) + torch.cat([-b, a], dim=-1) * freqs.sin().to(x.dtype)
-            a, b = x.chunk(2, dim=-1)
-            return torch.cat([content, torch.stack([a, b], dim=-1).flatten(-2)], dim=-1)
-
-        query, key = rotate(query), rotate(key)
-        return query, key, key, q, hidden_states
-
     def forward(
         self,
         hidden_states,
@@ -642,17 +543,14 @@ class ErnieHCAAttention(DSv4HybridSelfAttention):
     ):
         _check_attention_inputs(rotary_pos_emb, attention_bias, rotary_pos_cos, rotary_pos_sin, rotary_pos_cos_sin,
                                 inference_context, inference_params)
+        _check_thd(packed_seq_params)
         # THD CP: this rank owns rows [rank * s, (rank + 1) * s); pass the compressor window and projected KV.
         orig_cp_group = self.pg_collection.cp
         cp_group = orig_cp_group
-        if packed_seq_params is not None and packed_seq_params.local_cp_size is not None:
+        if packed_seq_params.local_cp_size is not None:
             assert packed_seq_params.cp_group is not None, 'cp_group must be set in dynamic-cp mode'
             cp_group = packed_seq_params.cp_group
-        cp_size = cp_group.size()
-        qkv_format = packed_seq_params.qkv_format if packed_seq_params is not None else None
-        if cp_size > 1 and qkv_format != 'thd':
-            raise ValueError('Ernie5V2 HCA with CP requires qkv_format="thd".')
-        use_thd_cp = cp_size > 1 and qkv_format == 'thd'
+        use_thd_cp = cp_group.size() > 1
         if use_thd_cp and packed_seq_params.cp_partition_mode != 'contiguous':
             raise ValueError('Ernie5V2 HCA THD CP requires a contiguous CP partition.')
         self.pg_collection.cp = cp_group
@@ -687,9 +585,7 @@ class ErnieHCAAttention(DSv4HybridSelfAttention):
             forced_released_tensors.append(boundary_kv)
         core_attn_out = core_attn_manager.group_offload(core_attn_out, forced_released_tensors=forced_released_tensors)
 
-        packed_seq = packed_seq_params is not None and packed_seq_params.qkv_format == 'thd'
-        if packed_seq:
-            core_attn_out = core_attn_out.reshape(core_attn_out.size(0), 1, -1)  # (t, np, hn) -> (t, 1, np*hn)
+        core_attn_out = core_attn_out.reshape(core_attn_out.size(0), 1, -1)  # (t, np, hn) -> (t, 1, np*hn)
         if self.recompute_up_proj:
             self.qkv_up_checkpoint.discard_output_and_register_recompute(core_attn_out)
             self.qkv_up_checkpoint = None
@@ -698,14 +594,11 @@ class ErnieHCAAttention(DSv4HybridSelfAttention):
         seq_len = core_attn_out.size(0)
         pos_dim = self.config.qk_pos_emb_head_dim
         core_attn_out = core_attn_out.view(seq_len, core_attn_out.size(1), self.num_attention_heads_per_partition, -1)
-        if packed_seq:
-            cu_seqlens_kv = packed_seq_params.cu_seqlens_kv_padded
-            if cu_seqlens_kv is None:
-                cu_seqlens_kv = packed_seq_params.cu_seqlens_kv
-            rope_seqlen = max_seqlen = packed_seq_params.max_seqlen_kv
-        else:
-            cu_seqlens_kv, rope_seqlen, max_seqlen = None, seq_len, None
-        freqs = self.rotary_pos_emb(rope_seqlen, packed_seq=packed_seq)
+        cu_seqlens_kv = packed_seq_params.cu_seqlens_kv_padded
+        if cu_seqlens_kv is None:
+            cu_seqlens_kv = packed_seq_params.cu_seqlens_kv
+        max_seqlen = packed_seq_params.max_seqlen_kv
+        freqs = self.rotary_pos_emb(max_seqlen, packed_seq=True)
         if self._dsv4_uses_yarn_rope:
             freqs, _ = freqs
         if use_thd_cp:
@@ -724,7 +617,7 @@ class ErnieHCAAttention(DSv4HybridSelfAttention):
         else:
             content_part, rot_part = torch.split(core_attn_out, [core_attn_out.size(-1) - pos_dim, pos_dim], dim=-1)
             rot_part = apply_rotary_pos_emb(
-                rot_part.squeeze(1) if packed_seq else rot_part,
+                rot_part.squeeze(1),
                 freqs,
                 self.config,
                 cu_seqlens=cu_seqlens_kv,
@@ -735,9 +628,7 @@ class ErnieHCAAttention(DSv4HybridSelfAttention):
                 mla_output_remove_interleaving=True,
                 max_seqlen=max_seqlen,
             )
-            if packed_seq:
-                rot_part = rot_part.unsqueeze(1)
-            core_attn_out = torch.cat([content_part, rot_part], dim=-1)
+            core_attn_out = torch.cat([content_part, rot_part.unsqueeze(1)], dim=-1)
 
         core_attn_out = self.vha(core_attn_out)
         # grouped output projection
@@ -946,9 +837,6 @@ class ErnieDSAIndexer(MegatronModule):
         scores = torch.einsum('sbhd,tbd->bsht', q.float(), k.float()).relu()
         return (scores * weights.float().permute(1, 0, 2).unsqueeze(-1)).sum(-2) * self.head_dim**-0.5
 
-    def forward(self, hidden, q_latent, positions):
-        return self.scores(*self.projections(hidden, q_latent, positions))
-
 
 class _ErnieFlashMQA(torch.autograd.Function):
     """Absorbed-MQA sparse attention (d_qk 576, d_v 512): FlashMLA forward + cuDNN DSA backward."""
@@ -1061,31 +949,8 @@ class ErnieMQACoreAttention(MegatronModule):
         # Indexer-loss tracker slot (1-indexed); set by ErnieMQAAttention. None skips the logging.
         self.loss_layer_number = None
 
-    def forward(self, query, key, hidden, q_latent, positions, attention_mask=None):
-        dims = self.config.ernie_hybrid_mla_dims
-        length, batch = query.shape[:2]
-        rows = torch.arange(length, device=query.device)
-        index_logits = self.indexer(hidden, q_latent, positions)
-        remote = rows[None, :] <= rows[:, None] - self.config.csa_window_size
-        if attention_mask is not None:
-            remote = remote[None] & ~attention_mask[:, 0]
-        index_logits = index_logits.masked_fill(~remote, float('-inf'))
-        budget = self.config.ernie_dsa_dims['topk']
-        chosen = torch.topk(index_logits, min(budget, length), dim=-1).indices
-        valid = torch.isfinite(torch.gather(index_logits, -1, chosen))
-        chosen = torch.where(valid, chosen, -1)
-        if chosen.shape[-1] < budget:
-            chosen = F.pad(chosen, (0, budget - chosen.shape[-1]), value=-1)
-        window_size = self.config.csa_window_size
-        window_start = torch.clamp(rows - window_size + 1, min=0)
-        window = window_start[:, None] + torch.arange(window_size, device=query.device)[None]
-        window = torch.where(window <= rows[:, None], window, -1).expand(batch, -1, -1)
-        indices = torch.cat([chosen, window], dim=-1).int()
-        scale = (dims['qk_nope_head_dim'] + dims['qk_rope_head_dim'])**-0.5
-        return _ErnieFlashMQA.apply(query, key, self.softmax_offset, indices, scale, dims['kv_lora_rank'], 0)
-
-    def _forward_thd(self, query, key, hidden, q_latent, positions, k_positions, cu_seqlens, cp_group, global_start):
-        """THD / context-parallel path: local queries against the globally gathered latent KV."""
+    def forward(self, query, key, hidden, q_latent, positions, k_positions, cu_seqlens, cp_group, global_start):
+        """Local THD queries against the latent KV, gathered to the global sequence under CP."""
         dims = self.config.ernie_hybrid_mla_dims
         device = query.device
         l_local = query.shape[0]
@@ -1212,33 +1077,8 @@ class ErnieMQAAttention(MegatronModule):
         self._ernie_rope = (None, )
 
     def forward(self, hidden_states, attention_mask, packed_seq_params=None, position_ids=None, **kwargs):
-        if packed_seq_params is not None:
-            return self._forward_thd(hidden_states, packed_seq_params)
-        dims = self.dims
-        s, b = hidden_states.shape[:2]
-        positions = torch.arange(s, device=hidden_states.device)[:, None].expand(s, b)
-        q_latent = self.q_layernorm(self.linear_q_down_proj(hidden_states))
-        q = self.linear_q_up_proj(q_latent).view(s, b, dims['num_heads'], -1)
-        q_nope, q_pe = q.split([dims['qk_nope_head_dim'], dims['qk_rope_head_dim']], dim=-1)
-        kv, k_pe = self.linear_kv_down_proj(hidden_states).split([dims['kv_lora_rank'], dims['qk_rope_head_dim']],
-                                                                 dim=-1)
-        kv = self.kv_layernorm(kv)
-        if self.config.ernie_mqa_rope_adjacent_pairing:
-            q_pe, k_pe = _ernie_deinterleave(q_pe), _ernie_deinterleave(k_pe)
-        q_pe = _ernie_half_rope(q_pe, positions, dims['rope_theta'], dims['qk_rope_head_dim'])
-        k_pe = _ernie_half_rope(k_pe.unsqueeze(-2), positions, dims['rope_theta'], dims['qk_rope_head_dim'])
-        from .ernie_grouped_matmul import ernie_grouped_matmul
-        q_nope = ernie_grouped_matmul(
-            q_nope, self.k_b_proj.view(dims['num_heads'], dims['kv_lora_rank'], dims['qk_nope_head_dim']))
-        query, key = torch.cat([q_nope, q_pe], -1), torch.cat([kv, k_pe.squeeze(-2)], -1)
-        out = self.core_attention(query, key, hidden_states, q_latent, positions, attention_mask)
-        out = ernie_grouped_matmul(out, self.v_b_proj.view(dims['num_heads'], dims['v_head_dim'], dims['kv_lora_rank']))
-        out = self.vha(out).flatten(-2)
-        out = self.output_gate(out, q_latent)
-        return self.linear_proj(out), None
-
-    def _forward_thd(self, hidden_states, packed_seq_params):
-        """THD path: per-document positions, global latent KV under CP, local output rows."""
+        """Per-document positions, global latent KV under CP, local output rows."""
+        _check_thd(packed_seq_params)
         dims = self.dims
         device = hidden_states.device
         cp_group = packed_seq_params.cp_group
@@ -1280,8 +1120,8 @@ class ErnieMQAAttention(MegatronModule):
         valid = (g_rows >= bounds[g_doc]) & (g_rows < bounds[g_doc + 1])
         g_positions = torch.where(valid, g_rows - bounds[g_doc], torch.zeros_like(g_rows))
         g_positions = g_positions[:, None].expand(key.shape[0], b)
-        out = self.core_attention._forward_thd(query, key, hidden_states, q_latent, positions, g_positions, cu,
-                                               cp_group, global_start)
+        out = self.core_attention(query, key, hidden_states, q_latent, positions, g_positions, cu, cp_group,
+                                  global_start)
         out = ernie_grouped_matmul(out, self.v_b_proj.view(dims['num_heads'], dims['v_head_dim'], dims['kv_lora_rank']))
         out = self.vha(out).flatten(-2)
         out = self.output_gate(out, q_latent)
