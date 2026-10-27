@@ -258,13 +258,13 @@ def hf_to_mcore_config(hf_config: PretrainedConfig) -> Dict[str, Any]:
             # V4.1 has no Hash-MoE bootstrap layers.
             res['moe_n_hash_layers'] = 0
             res['engram_enabled'] = bool(res.get('engram_layer_ids'))
-    elif llm_model_type in {'ernie5_v2', 'ernie'}:
-        # Ernie5V2: compress_ratios -2 = MLA layer, 128 = HCA (DSv4 hybrid) layer; trailing entries are MTP.
+    elif llm_model_type in {'ernie5_5', 'ernie5_v2', 'ernie'}:  # ernie5_v2: erniebot HF exports
+        # ERNIE5.5: compress_ratios -2 = MLA layer, 128 = HCA (DSv4 hybrid) layer; trailing entries are MTP.
         ratios = [int(r) for r in hf_config.compress_ratios]
         res['mtp_num_layers'] = getattr(hf_config, 'num_nextn_predict_layers', 0) or None
         res['ernie_layer_types'] = ['mla' if r == -2 else 'hca' for r in ratios]
         if getattr(hf_config, 'mla_dense_layers', None):
-            raise ValueError('Ernie5V2 does not support mla_dense_layers; all compress_ratio -2 layers are latent MQA.')
+            raise ValueError('ERNIE5.5 does not support mla_dense_layers; all compress_ratio -2 layers are latent MQA.')
         # megatron-core accepts only {0, 4, 128}; MLA layers never read it. ModelConfig appends the MTP entries.
         res['csa_compress_ratios'] = [128 if r == -2 else r for r in ratios[:res['num_layers']]]
         res['ernie_hybrid_mla_dims'] = {

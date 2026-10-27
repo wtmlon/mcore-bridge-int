@@ -1,5 +1,5 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Ernie5V2: hybrid HCA / MLA attention, mHC, split-feature MoE and multimax lm_head (training only, TP 1)."""
+"""ERNIE5.5: hybrid HCA / MLA attention, mHC, split-feature MoE and multimax lm_head (training only, TP 1)."""
 import copy
 import torch
 import torch.nn as nn
@@ -60,7 +60,7 @@ except ImportError:
     cp_utils = None
 
 @dataclass
-class Ernie5V2Config(ModelConfig):
+class Ernie5_5Config(ModelConfig):
     # Per-layer attention type (hca | mla), length num_layers + #MTP, in HF compress_ratios order.
     ernie_layer_types: Optional[List[str]] = None
     # MLA layer geometry (HF hybrid_mla_*); the global config keeps the HCA geometry.
@@ -100,7 +100,7 @@ class Ernie5V2Config(ModelConfig):
         if (self.dsa_indexer_loss_coeff or 0.) > 0 and getattr(self, 'experimental_attention_variant_loss_scale_func',
                                                                None) is None:
             if not self.dsa_indexer_use_sparse_loss:
-                raise ValueError('Ernie5V2 implements the latent-MQA indexer loss only in its sparse form; '
+                raise ValueError('ERNIE5.5 implements the latent-MQA indexer loss only in its sparse form; '
                                  'set dsa_indexer_use_sparse_loss=True.')
             # Megatron only installs the DSA loss-scale hook for the dsa variant; reuse it for the indexer loss.
             self.experimental_attention_variant_loss_scale_func = _ErnieIndexerLoss.set_loss_scale
@@ -108,14 +108,14 @@ class Ernie5V2Config(ModelConfig):
             self.bias_activation_fusion = False
             self.use_te_activation_func = True
         elif self.ernie_hidden_act != 'silu':
-            raise ValueError(f'Unsupported Ernie5V2 activation: {self.ernie_hidden_act}')
+            raise ValueError(f'Unsupported ERNIE5.5 activation: {self.ernie_hidden_act}')
         if self.ernie_mqa_rope_adjacent_pairing and not (self.ernie_hybrid_mla_attention == 'mqa_dsa'
                                                          and 'mla' in (self.ernie_layer_types or [])):
             # Without latent-MQA layers the switch would be a silent no-op.
             raise ValueError('mqa_latent_rope_adjacent_pairing requires hybrid_mla_attention="mqa_dsa" '
                              'and at least one compress_ratios entry equal to -2.')
         if 'mla' in (self.ernie_layer_types or []) and self.ernie_hybrid_mla_attention != 'mqa_dsa':
-            raise ValueError('Ernie5V2 implements the compress_ratio -2 layers only as latent MQA; '
+            raise ValueError('ERNIE5.5 implements the compress_ratio -2 layers only as latent MQA; '
                              f'got hybrid_mla_attention={self.ernie_hybrid_mla_attention!r}.')
         super().__post_init__()
 
@@ -439,7 +439,7 @@ class ErnieHyperConnectionModule(HyperConnectionModule):
         if self._fp32_mix:
             self._h_post_bda_op = _fp32_h_post_bda
             self._sinkhorn_op = _ernie_sinkhorn
-        # apply_h_res (dropout > 0 path) is not fp32-patched; Ernie5V2Config pins dropout to 0.
+        # apply_h_res (dropout > 0 path) is not fp32-patched; Ernie5_5Config pins dropout to 0.
 
     def compute_mappings(self, x):
         if not self._fp32_mix:
@@ -475,23 +475,9 @@ class ErnieHyperConnectionTransformerLayer(HyperConnectionTransformerLayer):
         return output
 
 
-def _patch_dynamic_compile() -> None:
-    """Recompile the CSA/DSv4 ``@torch.compile`` helpers with ``dynamic=True`` for varying packed shapes."""
-    from megatron.core.transformer.experimental_attention_variant import deepseek_v4_hybrid_attention
-    from megatron.core.transformer.experimental_attention_variant.csa_utils import cp_utils
-    for module, name in ((deepseek_v4_hybrid_attention, '_q_rms_norm'), (cp_utils, '_build_cp_indexer_layout')):
-        fn = getattr(module, name)
-        orig = getattr(fn, '_torchdynamo_orig_callable', None)
-        if orig is None or getattr(fn, '_ernie_dynamic', False):
-            continue
-        new_fn = torch.compile(orig, dynamic=True)
-        new_fn._ernie_dynamic = True
-        setattr(module, name, new_fn)
-
-
 def _check_attention_inputs(rotary_pos_emb, attention_bias, rotary_pos_cos, rotary_pos_sin, rotary_pos_cos_sin,
                             inference_context, inference_params):
-    assert not rotary_pos_emb, 'Ernie5V2 attention applies RoPE in-layer; no rotary table may be passed in.'
+    assert not rotary_pos_emb, 'ERNIE5.5 attention applies RoPE in-layer; no rotary table may be passed in.'
     assert attention_bias is None, 'Attention bias is not supported.'
     assert rotary_pos_cos is None and rotary_pos_sin is None and not rotary_pos_cos_sin, 'Flash decoding unsupported.'
     assert inference_context is None and inference_params is None, 'Inference is not supported.'
@@ -499,7 +485,7 @@ def _check_attention_inputs(rotary_pos_emb, attention_bias, rotary_pos_cos, rota
 
 def _check_thd(packed_seq_params):
     if packed_seq_params is None or packed_seq_params.qkv_format != 'thd':
-        raise ValueError('Ernie5V2 attention only runs packed THD inputs; Ernie5V2GPTModel.forward packs '
+        raise ValueError('ERNIE5.5 attention only runs packed THD inputs; Ernie5_5GPTModel.forward packs '
                          'padded batches before the decoder.')
 
 
@@ -519,7 +505,7 @@ class ErnieHCAAttention(DSv4HybridSelfAttention):
             compressor = getattr(self.core_attention, 'compressor', None)
             if compressor is not None:  # captured the YaRN rope at build time
                 compressor.rotary_pos_emb = self.rotary_pos_emb
-        # GPTModel deletes per-layer rope for MLA models; Ernie5V2GPTModel restores it from here.
+        # GPTModel deletes per-layer rope for MLA models; Ernie5_5GPTModel restores it from here.
         self._ernie_rope = (self.rotary_pos_emb, )
         _seed_zero_sink(self.core_attention.attn_sink)
         self.vha = VHAPostmix(config, num_heads=self.config.num_attention_heads, rank=config.ernie_vha_rank)
@@ -554,7 +540,7 @@ class ErnieHCAAttention(DSv4HybridSelfAttention):
             cp_group = packed_seq_params.cp_group
         use_thd_cp = cp_group.size() > 1
         if use_thd_cp and packed_seq_params.cp_partition_mode != 'contiguous':
-            raise ValueError('Ernie5V2 HCA THD CP requires a contiguous CP partition.')
+            raise ValueError('ERNIE5.5 HCA THD CP requires a contiguous CP partition.')
         self.pg_collection.cp = cp_group
         boundary_hidden = None
         if use_thd_cp:
@@ -674,10 +660,10 @@ class ErnieSplitFeatureTopKRouter(TopKRouter):
     """Split-feature router: sigmoid(W x) + sigmoid(W1 x) scores, noaux_tc bias selection, per-expert scale."""
 
     def __init__(self, config, **kwargs):
-        assert config.moe_router_score_function == 'sigmoid', 'Ernie5V2 routing requires sigmoid scores.'
-        assert config.moe_router_num_groups is None, 'Ernie5V2 uses no group-limited routing.'
+        assert config.moe_router_score_function == 'sigmoid', 'ERNIE5.5 routing requires sigmoid scores.'
+        assert config.moe_router_num_groups is None, 'ERNIE5.5 uses no group-limited routing.'
         # The parent's aux-loss path re-applies the score function on top of the pre-computed scores.
-        assert config.moe_aux_loss_coeff == 0., 'Ernie5V2 uses noaux_tc balancing; moe_aux_loss_coeff must be 0.'
+        assert config.moe_aux_loss_coeff == 0., 'ERNIE5.5 uses noaux_tc balancing; moe_aux_loss_coeff must be 0.'
         super().__init__(config=config, **kwargs)
         device = torch.cuda.current_device()
         self.weight_1 = mark_keep_in_fp32(
@@ -1089,7 +1075,7 @@ class ErnieMQAAttention(MegatronModule):
             cp_group = parallel_state.get_context_parallel_group()
         cp_size, cp_rank = cp_group.size(), cp_group.rank()
         if cp_size > 1 and packed_seq_params.cp_partition_mode != 'contiguous':
-            raise ValueError('Ernie5V2 latent MQA THD CP requires a contiguous CP partition.')
+            raise ValueError('ERNIE5.5 latent MQA THD CP requires a contiguous CP partition.')
         cu = packed_seq_params.cu_seqlens_q_padded
         if cu is None:
             cu = packed_seq_params.cu_seqlens_q
@@ -1150,12 +1136,12 @@ def _get_backend(config):
 
 
 def _build_shared_experts(*, config, pg_collection, gate: bool = False, submodules, name=None):
-    # Ernie5V2's shared expert is not gated (moe_shared_expert_gate stays False).
+    # ERNIE5.5's shared expert is not gated (moe_shared_expert_gate stays False).
     return SharedExpertMLP(config=config, submodules=submodules, gate=gate, pg_collection=pg_collection, name=name)
 
 
-def get_ernie5v2_layer_spec(config, attention_type: str, is_moe: bool) -> ModuleSpec:
-    """TransformerLayer spec of one Ernie5V2 layer slot (attention_type: 'hca' | 'mla')."""
+def get_ernie5_5_layer_spec(config, attention_type: str, is_moe: bool) -> ModuleSpec:
+    """TransformerLayer spec of one ERNIE5.5 layer slot (attention_type: 'hca' | 'mla')."""
     backend = _get_backend(config)
     if attention_type == 'hca':
         attention = get_dsv4_hybrid_module_spec_for_backend(config, backend)
@@ -1172,7 +1158,7 @@ def get_ernie5v2_layer_spec(config, attention_type: str, is_moe: bool) -> Module
             metainfo={'fuse_input_layernorm': False},
         )
     else:
-        raise ValueError(f'Unknown Ernie5V2 attention layer type: {attention_type!r}')
+        raise ValueError(f'Unknown ERNIE5.5 attention layer type: {attention_type!r}')
 
     if is_moe:
         mlp = partial(
@@ -1211,7 +1197,7 @@ def get_ernie5v2_layer_spec(config, attention_type: str, is_moe: bool) -> Module
     )
 
 
-def get_ernie5v2_decoder_block_spec(config, vp_stage: Optional[int] = None) -> TransformerBlockSubmodules:
+def get_ernie5_5_decoder_block_spec(config, vp_stage: Optional[int] = None) -> TransformerBlockSubmodules:
     if config.pipeline_model_parallel_layout is not None:
         layer_ids = config.pipeline_model_parallel_layout.get_layer_id_list(
             layer_type=LayerType.decoder, vp_stage=vp_stage)
@@ -1221,7 +1207,7 @@ def get_ernie5v2_decoder_block_spec(config, vp_stage: Optional[int] = None) -> T
         layer_ids = range(offset, offset + num_layers)
     return TransformerBlockSubmodules(
         layer_specs=[
-            get_ernie5v2_layer_spec(config, config.ernie_layer_types[i], bool(config.moe_layer_freq[i]))
+            get_ernie5_5_layer_spec(config, config.ernie_layer_types[i], bool(config.moe_layer_freq[i]))
             for i in layer_ids
         ],
         layer_norm=_get_backend(config).layer_norm(rms_norm=True, for_qk=False),
@@ -1233,7 +1219,7 @@ _MTP_WEIGHT_ONLY_FREEZE = ('enorm.weight', 'hnorm.weight', 'e_proj.weight', 'h_p
                            'hc_head_base', 'hc_head_scale', 'final_layernorm.weight')
 
 
-class Ernie5V2GPTModel(GPTModel):
+class Ernie5_5GPTModel(GPTModel):
 
     @staticmethod
     def _share_parameter(module, name, parameter):
@@ -1327,7 +1313,7 @@ class Ernie5V2GPTModel(GPTModel):
             inference_params=inference_params)
         if packed_seq_params is not None:
             if packed_seq_params.qkv_format != 'thd':
-                raise ValueError(f'Ernie5V2 does not support qkv_format={packed_seq_params.qkv_format!r}.')
+                raise ValueError(f'ERNIE5.5 does not support qkv_format={packed_seq_params.qkv_format!r}.')
             return super().forward(
                 input_ids, position_ids, attention_mask, labels=labels, packed_seq_params=packed_seq_params,
                 loss_mask=loss_mask, **kwargs)
@@ -1341,10 +1327,10 @@ class Ernie5V2GPTModel(GPTModel):
         """
         config = self.config
         if config.context_parallel_size > 1 or config.pipeline_model_parallel_size > 1:
-            raise ValueError('Ernie5V2 padded batches need context_parallel_size=1 and '
+            raise ValueError('ERNIE5.5 padded batches need context_parallel_size=1 and '
                              'pipeline_model_parallel_size=1; train with --padding_free true.')
         if kwargs['decoder_input'] is not None:
-            raise ValueError('Ernie5V2 padded batches do not support decoder_input.')
+            raise ValueError('ERNIE5.5 padded batches do not support decoder_input.')
         batch_size, seq_len = input_ids.shape
         device = input_ids.device
         positions = torch.arange(seq_len, device=device)
@@ -1357,7 +1343,7 @@ class Ernie5V2GPTModel(GPTModel):
             valid = ~attention_mask.bool().all(dim=(1, 2))
         lengths = valid.sum(-1, dtype=torch.int32)
         if not torch.equal(valid, positions[None] < lengths[:, None]):
-            raise ValueError('Ernie5V2 padded batches must be right-padded.')
+            raise ValueError('ERNIE5.5 padded batches must be right-padded.')
         if position_ids is None:
             position_ids = positions[None].expand(batch_size, -1)
         index = valid.reshape(-1).nonzero().squeeze(-1)
@@ -1397,20 +1383,19 @@ class Ernie5V2GPTModel(GPTModel):
         return _ChunkedMultimax.apply(*args)
 
 
-class Ernie5V2Loader(ModelLoader):
-    model_cls = Ernie5V2GPTModel
+class Ernie5_5Loader(ModelLoader):
+    model_cls = Ernie5_5GPTModel
 
     def get_transformer_layer_spec(self, vp_stage: Optional[int] = None):
-        return get_ernie5v2_decoder_block_spec(self.config, vp_stage)
+        return get_ernie5_5_decoder_block_spec(self.config, vp_stage)
 
     def get_mtp_block_spec(self, transformer_layer_spec, vp_stage: Optional[int] = None):
         # The MTP inner layer is a dedicated MLA + MoE layer, not a copy of the decoder tail.
-        return super().get_mtp_block_spec(get_ernie5v2_layer_spec(self.config, 'mla', True), vp_stage=vp_stage)
+        return super().get_mtp_block_spec(get_ernie5_5_layer_spec(self.config, 'mla', True), vp_stage=vp_stage)
 
     def build_model(self, *args, **kwargs):
-        assert DSv4HybridSelfAttention is not object, ('Ernie5V2 requires the Megatron-Core dev branch: '
+        assert DSv4HybridSelfAttention is not object, ('ERNIE5.5 requires the Megatron-Core dev branch: '
                                                        '`pip install git+https://github.com/NVIDIA/Megatron-LM@dev`')
-        _patch_dynamic_compile()
         # the parent DSv4 attention builds a (discarded) YaRN rope that needs these attrs
         with _patch_YarnRotaryEmbedding(self.config):
             return super().build_model(*args, **kwargs)
@@ -1441,7 +1426,7 @@ def _rename_keys(state_dict, mapping):
     return res
 
 
-class Ernie5V2Bridge(GPTBridge):
+class Ernie5_5Bridge(GPTBridge):
     """HF layout: ``model.layers.{i}``; the MTP layer is ``model.layers.{num_layers}``, transposed hc params."""
     hf_expert_bias_key = 'e_score_correction_bias'
 
@@ -1604,9 +1589,9 @@ class Ernie5V2Bridge(GPTBridge):
 
 register_model(
     ModelMeta(
-        ModelType.ernie5_v2,
-        ['ernie5_v2'],
-        bridge_cls=Ernie5V2Bridge,
-        loader=Ernie5V2Loader,
-        config_cls=Ernie5V2Config,
+        ModelType.ernie5_5,
+        ['ernie5_5', 'ernie5_v2'],  # ernie5_v2: erniebot HF exports
+        bridge_cls=Ernie5_5Bridge,
+        loader=Ernie5_5Loader,
+        config_cls=Ernie5_5Config,
     ))

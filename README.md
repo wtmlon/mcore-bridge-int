@@ -1,4 +1,4 @@
-# ERNIE5-v2 适配说明
+# ERNIE5.5 适配说明
 
 - 基线：mcore-bridge commit `9c43ac42eb5883655648b5c5c5280b42cc53b527`
 - 环境：torch `2.12.0+cu130`，megatron-core `0.19.0`
@@ -6,11 +6,11 @@
 
 | 文件 | 类型 | 作用 |
 |---|---|---|
-| `src/mcore_bridge/model/gpts/ernie5_v2.py` | 新增 | ERNIE5-v2 Megatron 实现：HCA/MLA 混合注意力、latent MQA + DSA indexer、MoE 路由、hyper-connection、SD-MTP，及 HF↔Megatron 权重映射 |
+| `src/mcore_bridge/model/gpts/ernie5_5.py` | 新增 | ERNIE5.5 Megatron 实现：HCA/MLA 混合注意力、latent MQA + DSA indexer、MoE 路由、hyper-connection、SD-MTP，及 HF↔Megatron 权重映射 |
 | `src/mcore_bridge/model/gpts/ernie_grouped_matmul.py` | 新增 | latent MQA 吸收投影用的 Triton grouped BF16 matmul |
-| `src/mcore_bridge/model/gpts/__init__.py` | 修改 | 导入 `ernie5_v2` |
-| `src/mcore_bridge/model/constant.py` | 修改 | 新增模型类型 `ernie5_v2` |
-| `src/mcore_bridge/config/parser.py` | 修改 | ERNIE5-v2 HF config 到 Megatron config 的映射 |
+| `src/mcore_bridge/model/gpts/__init__.py` | 修改 | 导入 `ernie5_5` |
+| `src/mcore_bridge/model/constant.py` | 修改 | 新增模型类型 `ernie5_5` |
+| `src/mcore_bridge/config/parser.py` | 修改 | ERNIE5.5 HF config 到 Megatron config 的映射 |
 | `src/mcore_bridge/config/model_config.py` | 修改 | 新增 `calculate_per_row_loss`，与 `calculate_per_token_loss` 互斥 |
 | `src/mcore_bridge/model/gpt_model.py` | 修改 | per-row loss 下 MTP loss 按行 token 数归一化 |
 
