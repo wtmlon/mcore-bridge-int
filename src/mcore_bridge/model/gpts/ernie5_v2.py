@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from functools import partial
 from megatron.core.models.common.embeddings import RotaryEmbedding, apply_rotary_pos_emb
 from megatron.core.optimizer import optimizer as mcore_optimizer
+from megatron.core.packed_seq_params import PackedSeqParams
 from megatron.core.tensor_parallel.mappings import gather_from_sequence_parallel_region
 from megatron.core.transformer.enums import AttnMaskType
 from megatron.core.transformer.mlp import MLP, MLPSubmodules
@@ -498,7 +499,8 @@ def _check_attention_inputs(rotary_pos_emb, attention_bias, rotary_pos_cos, rota
 
 def _check_thd(packed_seq_params):
     if packed_seq_params is None or packed_seq_params.qkv_format != 'thd':
-        raise ValueError('Ernie5V2 only supports packed THD inputs; train with --padding_free true.')
+        raise ValueError('Ernie5V2 attention only runs packed THD inputs; Ernie5V2GPTModel.forward packs '
+                         'padded batches before the decoder.')
 
 
 class ErnieHCAAttention(DSv4HybridSelfAttention):
@@ -1303,6 +1305,84 @@ class Ernie5V2GPTModel(GPTModel):
 
     def _set_inv_freq(self):
         pass  # the model-level rotary table is unused
+
+    def forward(self,
+                input_ids,
+                position_ids,
+                attention_mask=None,
+                decoder_input=None,
+                labels=None,
+                inference_context=None,
+                packed_seq_params=None,
+                extra_block_kwargs=None,
+                runtime_gather_output=None,
+                *,
+                inference_params=None,
+                loss_mask=None):
+        kwargs = dict(
+            decoder_input=decoder_input,
+            inference_context=inference_context,
+            extra_block_kwargs=extra_block_kwargs,
+            runtime_gather_output=runtime_gather_output,
+            inference_params=inference_params)
+        if packed_seq_params is not None:
+            if packed_seq_params.qkv_format != 'thd':
+                raise ValueError(f'Ernie5V2 does not support qkv_format={packed_seq_params.qkv_format!r}.')
+            return super().forward(
+                input_ids, position_ids, attention_mask, labels=labels, packed_seq_params=packed_seq_params,
+                loss_mask=loss_mask, **kwargs)
+        return self._forward_padded(input_ids, position_ids, attention_mask, labels, loss_mask, kwargs)
+
+    def _forward_padded(self, input_ids, position_ids, attention_mask, labels, loss_mask, kwargs):
+        """Run a right-padded [b, s] batch (--padding_free false) as packed THD.
+
+        Padding tokens are dropped, so they reach neither attention nor the MoE router, and the
+        [1, T] loss / [1, T, V] logits are scattered back to [b, s] with zeros at padding.
+        """
+        config = self.config
+        if config.context_parallel_size > 1 or config.pipeline_model_parallel_size > 1:
+            raise ValueError('Ernie5V2 padded batches need context_parallel_size=1 and '
+                             'pipeline_model_parallel_size=1; train with --padding_free true.')
+        if kwargs['decoder_input'] is not None:
+            raise ValueError('Ernie5V2 padded batches do not support decoder_input.')
+        batch_size, seq_len = input_ids.shape
+        device = input_ids.device
+        positions = torch.arange(seq_len, device=device)
+        if isinstance(attention_mask, dict):
+            attention_mask = attention_mask['full_attention']
+        if attention_mask is None:
+            valid = torch.ones(batch_size, seq_len, dtype=torch.bool, device=device)
+        else:
+            # True marks a blocked pair; a key blocked for every query is padding (as in GPTModel.forward).
+            valid = ~attention_mask.bool().all(dim=(1, 2))
+        lengths = valid.sum(-1, dtype=torch.int32)
+        if not torch.equal(valid, positions[None] < lengths[:, None]):
+            raise ValueError('Ernie5V2 padded batches must be right-padded.')
+        if position_ids is None:
+            position_ids = positions[None].expand(batch_size, -1)
+        index = valid.reshape(-1).nonzero().squeeze(-1)
+
+        def pack(tensor):
+            return None if tensor is None else tensor.reshape(-1)[index][None]
+
+        cu_seqlens = F.pad(lengths.cumsum(0, dtype=torch.int32), (1, 0))
+        max_seqlen = int(lengths.max())
+        packed_seq_params = PackedSeqParams(
+            qkv_format='thd',
+            cu_seqlens_q=cu_seqlens,
+            cu_seqlens_kv=cu_seqlens,
+            max_seqlen_q=max_seqlen,
+            max_seqlen_kv=max_seqlen)
+        output = super().forward(
+            pack(input_ids),
+            pack(position_ids),
+            None,
+            labels=pack(labels),
+            packed_seq_params=packed_seq_params,
+            loss_mask=pack(loss_mask),
+            **kwargs)[0]
+        padded = output.new_zeros(batch_size * seq_len, *output.shape[1:]).index_put((index, ), output)
+        return padded.view(batch_size, seq_len, *output.shape[1:])
 
     def _get_rotary_pos_emb(self, *args, **kwargs):
         # Each layer applies its own RoPE; an empty dict (not None) passes through GPTModel/MTP.

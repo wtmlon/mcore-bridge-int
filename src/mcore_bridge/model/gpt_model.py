@@ -529,9 +529,20 @@ class GPTModel(McoreGPTModel):
                 loss_mask_ = (loss_mask & (mtp_labels != -100))
                 num_tokens = loss_mask_.sum()
                 mtp_loss = loss_mask_ * mtp_loss
+                if self.config.calculate_per_row_loss:
+                    # Normalize by the tokens of the whole packed row (summed over the CP group); the
+                    # cp_size factor undoes the DP x CP gradient average, as in the main per-row loss.
+                    cp_size = self.cp_group.size() if self.cp_group is not None else 1
+                    row_num_tokens = num_tokens.float()
+                    if cp_size > 1:
+                        torch.distributed.all_reduce(row_num_tokens, group=self.cp_group)
+                    row_scale = cp_size / row_num_tokens.clamp(min=1)
                 if self.training:
-                    mtp_loss_for_log = (
-                        torch.sum(mtp_loss) / num_tokens if num_tokens > 0 else mtp_loss.new_tensor(0.0))
+                    if self.config.calculate_per_row_loss:
+                        mtp_loss_for_log = torch.sum(mtp_loss) * row_scale
+                    else:
+                        mtp_loss_for_log = (
+                            torch.sum(mtp_loss) / num_tokens if num_tokens > 0 else mtp_loss.new_tensor(0.0))
                     avg_group = parallel_state.get_data_parallel_group(with_context_parallel=True)
                     if hasattr(MTPLossLoggingHelper, 'save_metrics_to_tracker'):
                         # mcore >= 0.19 main branch: save_metrics_to_tracker with correct/total
@@ -557,6 +568,8 @@ class GPTModel(McoreGPTModel):
                     # MTP has fewer valid tokens after rolling, so rescale by original_num_tokens.
                     hidden_states = MTPLossAutoScaler.apply(
                         hidden_states, mtp_loss_scale * mtp_loss * (original_num_tokens / safe_num_tokens))
+                elif self.config.calculate_per_row_loss:
+                    hidden_states = MTPLossAutoScaler.apply(hidden_states, mtp_loss_scale * mtp_loss * row_scale)
                 else:
                     hidden_states = MTPLossAutoScaler.apply(hidden_states, mtp_loss_scale * mtp_loss / safe_num_tokens)
         sequence_parallel_override = False

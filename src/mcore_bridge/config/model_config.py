@@ -284,6 +284,9 @@ class ModelConfig(TransformerConfig):
     # mtp
     mtp_decoder_input_detach: bool = False
     mtp_shared_weights: bool = False
+    # Average each packed row (micro batch) over its own supervised tokens, counted over the CP group,
+    # instead of over the micro batch tokens of every rank (``calculate_per_token_loss=False``).
+    calculate_per_row_loss: bool = False
 
     # visual
     language_model_only: bool = False
@@ -357,6 +360,8 @@ class ModelConfig(TransformerConfig):
                             'experimental attention variant requires megatron-core>=0.16.0')
         if isinstance(self.moe_router_dtype, str) and self.moe_router_dtype.lower() == 'none':
             self.moe_router_dtype = None
+        if self.calculate_per_row_loss and self.calculate_per_token_loss:
+            raise ValueError('calculate_per_row_loss is incompatible with calculate_per_token_loss=True.')
         if self.moe_shared_expert_intermediate_size == 0:
             self.moe_shared_expert_intermediate_size = None
         if self.num_moe_experts is not None:
