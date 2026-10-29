@@ -59,6 +59,7 @@ except ImportError:
     _McoreCSA = object
     cp_utils = None
 
+
 @dataclass
 class Ernie5_5Config(ModelConfig):
     # Per-layer attention type (hca | mla), length num_layers + #MTP, in HF compress_ratios order.
@@ -129,6 +130,9 @@ class ErnieSiTUActivation(nn.Module):
         self.linear_beta = config.ernie_situ_linear_beta
 
     def forward(self, x):
+        if x.is_cuda and x.is_contiguous():
+            from .ernie_fused_ops import fused_situ_glu
+            return fused_situ_glu(x, self.beta, self.linear_beta)
         gate, up = x.float().chunk(2, dim=-1)
         gate = self.beta * torch.tanh(gate / self.beta) * torch.sigmoid(gate)
         if self.linear_beta is not None:
@@ -487,6 +491,33 @@ def _check_thd(packed_seq_params):
     if packed_seq_params is None or packed_seq_params.qkv_format != 'thd':
         raise ValueError('ERNIE5.5 attention only runs packed THD inputs; Ernie5_5GPTModel.forward packs '
                          'padded batches before the decoder.')
+
+
+def _patch_thd_cp_local_rope():
+    # HCA q / kv / inverse-o and the CSA indexer RoPE under THD CP all go through this mcore helper.
+    unfused = cp_utils.apply_thd_cp_local_rope_unfused
+
+    def apply_thd_cp_local_rope(x,
+                                rotary_pos_emb,
+                                nope_dim,
+                                pos_dim,
+                                cu_seqlens_padded,
+                                global_start,
+                                config,
+                                inverse=False):
+        if (isinstance(config, Ernie5_5Config) and not config.rotary_interleaved and x.is_cuda
+                and rotary_pos_emb.shape[-1] == pos_dim):
+            from .ernie_fused_ops import fused_thd_cp_local_rope
+            return fused_thd_cp_local_rope(x, rotary_pos_emb, nope_dim, pos_dim, cu_seqlens_padded, global_start,
+                                           inverse)
+        return unfused(x, rotary_pos_emb, nope_dim, pos_dim, cu_seqlens_padded, global_start, config, inverse)
+
+    apply_thd_cp_local_rope.unfused = unfused
+    cp_utils.apply_thd_cp_local_rope_unfused = apply_thd_cp_local_rope
+
+
+if cp_utils is not None and not hasattr(cp_utils.apply_thd_cp_local_rope_unfused, 'unfused'):
+    _patch_thd_cp_local_rope()
 
 
 class ErnieHCAAttention(DSv4HybridSelfAttention):
@@ -947,7 +978,6 @@ class ErnieMQACoreAttention(MegatronModule):
         window_size = self.config.csa_window_size
         bounds = cu_seqlens.long()
         rows = torch.arange(global_start, global_start + l_local, device=device)
-        cols = torch.arange(s_global, device=device)
         doc_ids = torch.bucketize(rows, bounds[1:], right=True).clamp_max(bounds.shape[0] - 2)
         doc_start = bounds[doc_ids]
         coeff = self.config.dsa_indexer_loss_coeff or 0.
@@ -958,24 +988,7 @@ class ErnieMQACoreAttention(MegatronModule):
             hidden, q_latent = hidden.detach(), q_latent.detach()
         q_idx, k_idx, w_idx = self.indexer.projections(
             hidden, q_latent, positions, k_positions=k_positions, cp_group=cp_group)
-        chunk = _ErnieFlashMQA.backward_chunk
-        chosen, chosen_scores = [], []
-        for start in range(0, l_local, chunk):
-            end = min(start + chunk, l_local)
-            logits = self.indexer.scores(q_idx[start:end], k_idx, w_idx[start:end], q_offset=global_start + start)
-            remote = (cols[None, :] <= rows[start:end, None] - window_size) & (
-                cols[None, :] >= doc_start[start:end, None])
-            logits = logits.masked_fill(~remote.unsqueeze(0), float('-inf'))
-            picked_scores, picked = torch.topk(logits, min(budget, s_global), dim=-1)
-            valid = torch.isfinite(picked_scores)
-            picked = torch.where(valid, picked, -1)
-            if picked.shape[-1] < budget:
-                picked = F.pad(picked, (0, budget - picked.shape[-1]), value=-1)
-                picked_scores = F.pad(picked_scores, (0, budget - picked_scores.shape[-1]), value=float('-inf'))
-            chosen.append(picked)
-            if need_loss:
-                chosen_scores.append(picked_scores)
-        chosen = torch.cat(chosen, dim=1)
+        chosen, chosen_scores = self.select_remote_topk(q_idx, k_idx, w_idx, rows, doc_start, global_start, s_global)
         window_start = torch.clamp(rows - window_size + 1, min=0).maximum(doc_start)
         window = window_start[:, None] + torch.arange(window_size, device=device)[None]
         window = torch.where(window <= rows[:, None], window, -1)[None].expand(chosen.shape[0], -1, -1)
@@ -986,8 +999,45 @@ class ErnieMQACoreAttention(MegatronModule):
         # ``[top-k, window]`` order: FlashMLA's lse_indexer covers exactly the first ``budget`` columns.
         out, lse_indexer = _ErnieFlashMQA.apply(query, key, self.softmax_offset, indices, scale, dims['kv_lora_rank'],
                                                 budget)
-        return self._indexer_loss(out, query, key, lse_indexer, chosen, torch.cat(chosen_scores, dim=1), q_idx, k_idx,
-                                  w_idx, scale, s_global, cp_group, coeff)
+        return self._indexer_loss(out, query, key, lse_indexer, chosen, chosen_scores, q_idx, k_idx, w_idx, scale,
+                                  s_global, cp_group, coeff)
+
+    def select_remote_topk(self, q_idx, k_idx, w_idx, rows, doc_start, global_start, s_global):
+        """Top-k indexer columns of each row among ``[doc_start, row - window]``, -1 padded to the budget."""
+        budget = self.config.ernie_dsa_dims['topk']
+        window_size = self.config.csa_window_size
+        chunk = _ErnieFlashMQA.backward_chunk
+        device = q_idx.device
+        cols = torch.arange(s_global, device=device)
+        # Rows and doc starts ascend, so a chunk sees at most columns [doc_start of its first row,
+        # last row - window]; only that slice is scored (one host sync for all chunks).
+        chunk_lo = doc_start[::chunk].tolist()
+        chosen, chosen_scores = [], []
+        for start in range(0, rows.shape[0], chunk):
+            end = min(start + chunk, rows.shape[0])
+            lo = chunk_lo[start // chunk]
+            hi = min(global_start + end - window_size, s_global)
+            if hi <= lo:
+                chosen.append(torch.full((q_idx.shape[1], end - start, budget), -1, dtype=torch.long, device=device))
+                chosen_scores.append(torch.full(chosen[-1].shape, float('-inf'), device=device))
+                continue
+            # The cuDNN score kernel needs at least as many keys as queries; the extra columns are masked.
+            if hi - lo < end - start:
+                lo = max(0, hi - (end - start))
+                hi = min(s_global, lo + end - start)
+            logits = self.indexer.scores(
+                q_idx[start:end], k_idx[lo:hi], w_idx[start:end], q_offset=global_start + start - lo)
+            remote = (cols[None, lo:hi] <= rows[start:end, None] - window_size) & (
+                cols[None, lo:hi] >= doc_start[start:end, None])
+            logits = logits.masked_fill(~remote.unsqueeze(0), float('-inf'))
+            picked_scores, picked = torch.topk(logits, min(budget, hi - lo), dim=-1)
+            picked = torch.where(torch.isfinite(picked_scores), picked + lo, -1)
+            if picked.shape[-1] < budget:
+                picked = F.pad(picked, (0, budget - picked.shape[-1]), value=-1)
+                picked_scores = F.pad(picked_scores, (0, budget - picked_scores.shape[-1]), value=float('-inf'))
+            chosen.append(picked)
+            chosen_scores.append(picked_scores)
+        return torch.cat(chosen, dim=1), torch.cat(chosen_scores, dim=1)
 
     def _indexer_loss(self, out, query, key, lse_indexer, chosen, chosen_scores, q_idx, k_idx, w_idx, scale, s_global,
                       cp_group, coeff):
@@ -1000,10 +1050,10 @@ class ErnieMQACoreAttention(MegatronModule):
             valid = topk_indices >= 0
             probs = torch.softmax(torch.where(valid, chosen_scores.float(), -1e30), dim=-1)
             probs = torch.where(valid, probs, 0.)
-            target = sparse_attn_score_recompute_wrapper(
-                query.detach().permute(1, 0, 2, 3).contiguous(),
-                key.detach().transpose(0, 1).contiguous(),
-                lse_indexer.float().contiguous(), topk_indices, scale)['target']
+            target = sparse_attn_score_recompute_wrapper(query.detach().permute(1, 0, 2, 3).contiguous(),
+                                                         key.detach().transpose(0, 1).contiguous(),
+                                                         lse_indexer.float().contiguous(), topk_indices,
+                                                         scale)['target']
             target = torch.where(valid, target, 0.)
             target = target / target.sum(-1, keepdim=True).clamp(min=eps)
             kl = target * (torch.log(target + eps) - torch.log(probs + eps))
@@ -1315,8 +1365,13 @@ class Ernie5_5GPTModel(GPTModel):
             if packed_seq_params.qkv_format != 'thd':
                 raise ValueError(f'ERNIE5.5 does not support qkv_format={packed_seq_params.qkv_format!r}.')
             return super().forward(
-                input_ids, position_ids, attention_mask, labels=labels, packed_seq_params=packed_seq_params,
-                loss_mask=loss_mask, **kwargs)
+                input_ids,
+                position_ids,
+                attention_mask,
+                labels=labels,
+                packed_seq_params=packed_seq_params,
+                loss_mask=loss_mask,
+                **kwargs)
         return self._forward_padded(input_ids, position_ids, attention_mask, labels, loss_mask, kwargs)
 
     def _forward_padded(self, input_ids, position_ids, attention_mask, labels, loss_mask, kwargs):
@@ -1379,6 +1434,9 @@ class Ernie5_5GPTModel(GPTModel):
         output_layer = self.output_layer
         args = (logits, output_layer.multimax_ranges, output_layer.multimax_ts,
                 self.config.ernie_multimax_compute_in_fp32)
+        if self.config.ernie_multimax_compute_in_fp32 and logits.is_cuda:
+            from .ernie_fused_ops import fused_multimax
+            return fused_multimax(logits.contiguous(), output_layer.multimax_ranges, output_layer.multimax_ts)
         # Autograd would keep several full-vocab FP32 temporaries for the trainable ranges/ts.
         return _ChunkedMultimax.apply(*args)
 
